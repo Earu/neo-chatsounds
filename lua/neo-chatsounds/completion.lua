@@ -51,7 +51,8 @@ hook.Add("HUDPaint", "chatsounds.Data.Loading", function()
 	local chat_x, chat_y = chat.GetChatBoxPos()
 	local _, chat_h = chat.GetChatBoxSize()
 	if chatsounds.Data.Loading.DisplayPerc then
-		local text = (chatsounds.Data.Loading.Text):format(math.max(0, math.min(100, math.Round((chatsounds.Data.Loading.Current / chatsounds.Data.Loading.Target) * 100))))
+		local target = tostring(chatsounds.Data.Loading.Target) == "nan" and 1 or chatsounds.Data.Loading.Target
+		local text = (chatsounds.Data.Loading.Text):format(math.max(0, math.min(100, math.Round((chatsounds.Data.Loading.Current / target) * 100))))
 		draw_shadowed_text(text, chat_x, chat_y + chat_h + 5, 255, 255, 255, 255)
 	else
 		draw_shadowed_text(chatsounds.Data.Loading.Text, chat_x, chat_y + chat_h + 5, 255, 255, 255, 255)
