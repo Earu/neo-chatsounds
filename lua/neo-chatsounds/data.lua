@@ -51,7 +51,10 @@ end
 local CACHE_DIR = "chatsounds/repositories"
 
 -- bump to invalidate cached repository lists when the stored sound_data schema changes
-local LIST_SCHEMA_VERSION = "2"
+local LIST_SCHEMA_VERSION = "3"
+
+local LIST_CACHE_HEADER = "#chatsounds-list\n"
+local LIST_CACHE_FOOTER = "#end\n"
 
 local LIST_TIMEOUT = 60
 local REFS_TIMEOUT = 15
@@ -72,7 +75,7 @@ local function get_cache_id(repo, branch, path)
 end
 
 local function get_list_cache_path(cache_id)
-	return ("%s/%s.json"):format(CACHE_DIR, cache_id)
+	return ("%s/%s.txt"):format(CACHE_DIR, cache_id)
 end
 
 local function get_meta_cache_path(cache_id)
@@ -85,24 +88,71 @@ local function ensure_cache_dir()
 	end
 end
 
-function data.CacheRepository(repo, branch, path)
-	ensure_cache_dir()
-
-	local json = chatsounds.Json.encode(data.Repositories[get_repo_key(repo, branch, path)])
-	file.Write(get_list_cache_path(get_cache_id(repo, branch, path)), json)
-end
-
-function data.LoadCachedRepository(repo, branch, path)
-	local json = file.Read(get_list_cache_path(get_cache_id(repo, branch, path)), "DATA")
-	if not json then return false end
-
-	local success, cached_repo = pcall(chatsounds.Json.decode, json)
-	if not success or not istable(cached_repo) or not istable(cached_repo.List) then
-		return false
+local function delete_legacy_list_caches()
+	for _, file_name in ipairs(file.Find(CACHE_DIR .. "/*.json", "DATA")) do
+		if file_name:match("^%x+%.json$") then
+			file.Delete(CACHE_DIR .. "/" .. file_name)
+		end
 	end
 
-	data.Repositories[get_repo_key(repo, branch, path)] = cached_repo
+	if SERVER and file.Exists("chatsounds/dyn_lookup.json", "DATA") then
+		file.Delete("chatsounds/dyn_lookup.json")
+	end
+end
+
+local sound_metatables = {}
+local function get_sound_metatable(repo, branch, base_path)
+	local repo_key = get_repo_key(repo, branch, base_path)
+	local mt = sound_metatables[repo_key]
+	if mt then return mt end
+
+	local url_prefix = BUILD_CONTENT_URL(repo, branch, "")
+	mt = {
+		UrlPrefix = url_prefix,
+		__index = function(sound_data, field)
+			if field == "Url" then
+				local url = url_prefix .. rawget(sound_data, "ContentPath")
+				rawset(sound_data, "Url", url)
+				return url
+			elseif field == "Path" then
+				local path = "chatsounds/cache/" .. rawget(sound_data, "Realm") .. "/" .. util.SHA1(sound_data.Url) .. ".ogg"
+				rawset(sound_data, "Path", path)
+				return path
+			elseif field == "Repo" then
+				return repo
+			elseif field == "Branch" then
+				return branch
+			elseif field == "Repository" then
+				return repo_key
+			end
+		end,
+	}
+
+	sound_metatables[repo_key] = mt
+	return mt
+end
+
+local function register_sound(list, lines, sound_mt, realm, sound_key, content_path)
+	if realm:find("[\t\n]") or content_path:find("[\t\n]") then return false end
+
+	local sounds = list[sound_key]
+	if not sounds then
+		sounds = {}
+		list[sound_key] = sounds
+	end
+
+	sounds[#sounds + 1] = setmetatable({ Realm = realm, ContentPath = content_path }, sound_mt)
+
+	if lines then
+		lines[#lines + 1] = sound_key .. "\t" .. realm .. "\t" .. content_path .. "\n"
+	end
+
 	return true
+end
+
+local function write_list_cache(cache_id, lines)
+	ensure_cache_dir()
+	file.Write(get_list_cache_path(cache_id), LIST_CACHE_HEADER .. table.concat(lines) .. LIST_CACHE_FOOTER)
 end
 
 local function read_meta(cache_id)
@@ -230,9 +280,65 @@ local function update_loading_state()
 	end
 end
 
-local function compile_msgpack_list(body, repo, branch, base_path)
+local function failed_task(err)
+	local t = chatsounds.Tasks.new()
+	t:reject(err)
+
+	return t
+end
+
+local function read_list_cache(repo, branch, base_path, expected_count)
+	local content = file.Read(get_list_cache_path(get_cache_id(repo, branch, base_path)), "DATA")
+	if not content then
+		return failed_task("no cached list")
+	end
+
+	if content:sub(1, #LIST_CACHE_HEADER) ~= LIST_CACHE_HEADER or content:sub(-#LIST_CACHE_FOOTER) ~= LIST_CACHE_FOOTER then
+		return failed_task("cached list is corrupted")
+	end
+
 	local list = {}
 	local sound_count = 0
+	local sound_mt = get_sound_metatable(repo, branch, base_path)
+
+	return chatsounds.Runners.Execute(function()
+		if data.Loading and expected_count then
+			data.Loading.Target = data.Loading.Target + expected_count
+		end
+
+		for sound_key, realm, content_path in content:gmatch("([^\t\n]+)\t([^\t\n]+)\t([^\n]+)\n") do
+			chatsounds.Runners.Yield()
+
+			update_loading_state()
+
+			if register_sound(list, nil, sound_mt, realm, sound_key, content_path) then
+				sound_count = sound_count + 1
+			end
+		end
+	end):next(function()
+		return { List = list, SoundCount = sound_count }
+	end)
+end
+
+function data.LoadCachedRepository(repo, branch, path, expected_count)
+	local t = chatsounds.Tasks.new()
+
+	read_list_cache(repo, branch, path, expected_count):next(function(result)
+		data.Repositories[get_repo_key(repo, branch, path)] = { List = result.List }
+		t:resolve(true)
+	end, function(err)
+		chatsounds.DebugLog(("Could not load the cached list of %s: %s"):format(get_repo_key(repo, branch, path), tostring(err)))
+		t:resolve(false)
+	end)
+
+	return t
+end
+
+local function compile_msgpack_list(body, repo, branch, base_path)
+	local list = {}
+	local lines = {}
+	local sound_count = 0
+	local sound_mt = get_sound_metatable(repo, branch, base_path)
 
 	return chatsounds.Runners.Execute(function()
 		local contents = chatsounds.MsgPack.unpack(body)
@@ -249,67 +355,87 @@ local function compile_msgpack_list(body, repo, branch, base_path)
 
 			update_loading_state()
 
-			sound_count = sound_count + 1
-
 			local realm = raw_sound_data[1]:lower()
 			local sound_key = raw_sound_data[2]:lower():gsub("%.ogg$", ""):gsub("[%_%-]", " "):gsub("[%s\t\n\r]+", " ")
-			local path = raw_sound_data[3]
+			local content_path = ("%s/%s"):format(base_path, raw_sound_data[3])
 
-			if #sound_key > 0 then
-				if not list[sound_key] then
-					list[sound_key] = {}
-				end
-
-				local content_path = ("%s/%s"):format(base_path, path)
-				local url = BUILD_CONTENT_URL(repo, branch, content_path)
-				local sound_path = ("chatsounds/cache/%s/%s.ogg"):format(realm, util.SHA1(url))
-				local sound_data = {
-					Url = url,
-					Realm = realm,
-					Path = sound_path,
-					Repo = repo,
-					Branch = branch,
-					ContentPath = content_path,
-				}
-
-				table.insert(list[sound_key], sound_data)
+			if #sound_key > 0 and register_sound(list, lines, sound_mt, realm, sound_key, content_path) then
+				sound_count = sound_count + 1
 			end
 		end
 	end):next(function()
-		return { List = list, SoundCount = sound_count }
+		return { List = list, Lines = lines, SoundCount = sound_count }
 	end)
+end
+
+local function collect_tree_paths(body)
+	if not body:find("\"tree\"%s*:%s*%[") then
+		error("invalid tree response from GitHub")
+	end
+
+	local paths = {}
+	local pos = 1
+	while true do
+		chatsounds.Runners.Yield()
+
+		local _, value_start = body:find("\"path\"%s*:%s*\"", pos)
+		if not value_start then break end
+
+		local scan_pos = value_start + 1
+		local has_escape = false
+		local value_end
+		while not value_end do
+			local special_pos = body:find("[\\\"]", scan_pos)
+			if not special_pos then
+				error("invalid tree response from GitHub")
+			end
+
+			if body:byte(special_pos) == 92 then
+				has_escape = true
+				scan_pos = special_pos + 2
+			else
+				value_end = special_pos
+			end
+		end
+
+		local path = body:sub(value_start + 1, value_end - 1)
+		if has_escape then
+			path = chatsounds.Json.decode("\"" .. path .. "\"")
+		end
+
+		paths[#paths + 1] = path
+		pos = value_end + 1
+	end
+
+	return paths
 end
 
 local function compile_tree_list(body, repo, branch, base_path)
 	local list = {}
+	local lines = {}
 	local sound_count = 0
 	local base_prefix = base_path .. "/"
+	local sound_mt = get_sound_metatable(repo, branch, base_path)
 
 	return chatsounds.Runners.Execute(function()
-		local resp = chatsounds.Json.decode(body)
-		if not istable(resp) or not istable(resp.tree) then
-			error("invalid tree response from GitHub")
-		end
-
-		if resp.truncated then
+		local paths = collect_tree_paths(body)
+		if body:find("\"truncated\":true", 1, true) or body:find("\"truncated\": true", 1, true) then
 			chatsounds.Error(("GitHub truncated the file tree of %s, some sounds will be missing"):format(repo))
 		end
 
 		if data.Loading then
-			data.Loading.Target = data.Loading.Target + #resp.tree
+			data.Loading.Target = data.Loading.Target + #paths
 		end
 
-		for _, file_data in pairs(resp.tree) do
+		for _, file_path in ipairs(paths) do
 			chatsounds.Runners.Yield()
 
 			update_loading_state()
 
-			if isstring(file_data.path) and file_data.path:GetExtensionFromFilename() == "ogg" and file_data.path:sub(1, #base_prefix) == base_prefix then
-				local path = file_data.path:sub(#base_path + 1)
+			if file_path:GetExtensionFromFilename() == "ogg" and file_path:sub(1, #base_prefix) == base_prefix then
+				local path = file_path:sub(#base_path + 1)
 				local path_chunks = path:Split("/")
 				if #path_chunks >= 3 then
-					sound_count = sound_count + 1
-
 					local realm = path_chunks[2]:lower()
 					local sound_key = path_chunks[3]:lower():gsub("%.ogg$", ""):gsub("[%_%-]", " "):gsub("[%s\t\n\r]+", " "):Trim()
 
@@ -323,29 +449,14 @@ local function compile_tree_list(body, repo, branch, base_path)
 						sound_key = path_chunks[#path_chunks]:lower():gsub("%.ogg$", ""):gsub("[%_%-]", " "):gsub("[%s\t\n\r]+", " "):Trim():sub(2)
 					end
 
-					if #sound_key > 0 then
-						if not list[sound_key] then
-							list[sound_key] = {}
-						end
-
-						local url = BUILD_CONTENT_URL(repo, branch, file_data.path)
-						local sound_path = ("chatsounds/cache/%s/%s.ogg"):format(realm, util.SHA1(url))
-						local sound_data = {
-							Url = url,
-							Realm = realm,
-							Path = sound_path,
-							Repo = repo,
-							Branch = branch,
-							ContentPath = file_data.path,
-						}
-
-						table.insert(list[sound_key], sound_data)
+					if #sound_key > 0 and register_sound(list, lines, sound_mt, realm, sound_key, file_path) then
+						sound_count = sound_count + 1
 					end
 				end
 			end
 		end
 	end):next(function()
-		return { List = list, SoundCount = sound_count }
+		return { List = list, Lines = lines, SoundCount = sound_count }
 	end)
 end
 
@@ -355,33 +466,41 @@ local function build_repository(repo, branch, base_path, use_msgpack, force_reco
 
 	local repo_key = get_repo_key(repo, branch, base_path)
 	local cache_id = get_cache_id(repo, branch, base_path)
-	local has_cache = file.Exists(get_list_cache_path(cache_id), "DATA")
-	local meta = has_cache and read_meta(cache_id) or nil
+	local meta = read_meta(cache_id)
+	local has_cache = meta ~= nil and file.Exists(get_list_cache_path(cache_id), "DATA")
 	local commit
 	local rate_limit_retries = 0
 	local work = chatsounds.Tasks.new()
 
-	local function load_cache()
-		if data.LoadCachedRepository(repo, branch, base_path) then return true end
-
-		has_cache = false
-		meta = nil
-		file.Delete(get_meta_cache_path(cache_id))
-
-		return false
+	local function refreshed_meta(etag)
+		return {
+			Commit = commit or meta.Commit,
+			Hash = meta.Hash,
+			ETag = not use_msgpack and (etag or meta.ETag) or nil,
+			SoundCount = meta.SoundCount,
+		}
 	end
 
-	local function use_cache(updated_meta, already_loaded)
-		if not already_loaded and not load_cache() then return false end
+	local function use_cache(updated_meta, on_unusable)
+		data.LoadCachedRepository(repo, branch, base_path, meta and meta.SoundCount):next(guard(work, function(loaded)
+			if not loaded then
+				has_cache = false
+				meta = nil
+				file.Delete(get_meta_cache_path(cache_id))
+				on_unusable()
 
-		if updated_meta then
-			write_meta(cache_id, updated_meta)
-		end
+				return
+			end
 
-		chatsounds.Log(("%s is up to date, not re-compiling lists"):format(repo_key))
-		work:resolve(false)
+			if updated_meta then
+				write_meta(cache_id, updated_meta)
+			end
 
-		return true
+			chatsounds.Log(("%s is up to date, not re-compiling lists"):format(repo_key))
+			work:resolve(false)
+		end), function(err)
+			work:reject(err)
+		end)
 	end
 
 	local function compile(res, hash)
@@ -390,17 +509,15 @@ local function build_repository(repo, branch, base_path, use_msgpack, force_reco
 		local start_time = SysTime()
 		local compiler = use_msgpack and compile_msgpack_list or compile_tree_list
 		compiler(res.Body, repo, branch, base_path):next(guard(work, function(result)
-			data.Repositories[repo_key] = {
-				Hash = hash,
-				List = result.List,
-			}
+			data.Repositories[repo_key] = { List = result.List }
 
 			file.Delete(get_meta_cache_path(cache_id))
-			data.CacheRepository(repo, branch, base_path)
+			write_list_cache(cache_id, result.Lines)
 			write_meta(cache_id, {
 				Commit = commit,
 				Hash = hash,
 				ETag = not use_msgpack and chatsounds.Http.GetHeader(res.Headers, "etag") or nil,
+				SoundCount = result.SoundCount,
 			})
 
 			chatsounds.Log(("Compiled %d sounds from %s in %s second(s)"):format(result.SoundCount, repo_key, tostring(SysTime() - start_time)))
@@ -413,15 +530,14 @@ local function build_repository(repo, branch, base_path, use_msgpack, force_reco
 	local fetch
 	local function handle_response(res)
 		if res.Status == 304 then
-			local updated_meta = {
-				Commit = commit or meta.Commit,
-				Hash = meta.Hash,
-				ETag = chatsounds.Http.GetHeader(res.Headers, "etag") or meta.ETag,
-			}
-
-			if not use_cache(updated_meta) then
+			if not has_cache then
 				fetch(false)
+				return
 			end
+
+			use_cache(refreshed_meta(chatsounds.Http.GetHeader(res.Headers, "etag")), function()
+				fetch(false)
+			end)
 
 			return
 		end
@@ -443,23 +559,12 @@ local function build_repository(repo, branch, base_path, use_msgpack, force_reco
 		end
 
 		local hash = util.SHA1(res.Body .. ";v" .. LIST_SCHEMA_VERSION)
-		if not force_recompile and has_cache then
-			local cached_hash = meta and meta.Hash
-			local already_loaded = false
-			if not cached_hash and load_cache() then
-				already_loaded = true
-				cached_hash = data.Repositories[repo_key].Hash
-			end
+		if not force_recompile and has_cache and meta.Hash == hash then
+			use_cache(refreshed_meta(chatsounds.Http.GetHeader(res.Headers, "etag")), function()
+				compile(res, hash)
+			end)
 
-			if cached_hash == hash then
-				local updated_meta = {
-					Commit = commit or (meta and meta.Commit),
-					Hash = hash,
-					ETag = chatsounds.Http.GetHeader(res.Headers, "etag") or (meta and meta.ETag),
-				}
-
-				if use_cache(updated_meta, already_loaded) then return end
-			end
+			return
 		end
 
 		compile(res, hash)
@@ -492,7 +597,11 @@ local function build_repository(repo, branch, base_path, use_msgpack, force_reco
 	resolve_commit(repo, branch):next(guard(work, function(resolved_commit)
 		commit = resolved_commit
 
-		if commit and not force_recompile and has_cache and meta and meta.Commit == commit and use_cache() then
+		if commit and not force_recompile and has_cache and meta.Commit == commit then
+			use_cache(nil, function()
+				fetch(not force_recompile)
+			end)
+
 			return
 		end
 
@@ -502,20 +611,33 @@ local function build_repository(repo, branch, base_path, use_msgpack, force_reco
 	end)
 
 	local t = chatsounds.Tasks.new()
-	work:next(function(recompiled)
-		t:resolve(recompiled)
-	end, function(err)
-		err = tostring(err)
-
-		if has_cache and data.LoadCachedRepository(repo, branch, base_path) then
-			chatsounds.Log(("Could not update %s (%s), using the cached list"):format(repo_key, err))
-			t:resolve(false)
-		elseif data.Repositories[repo_key] then
+	local function keep_loaded_list(err)
+		if data.Repositories[repo_key] then
 			chatsounds.Log(("Could not update %s (%s), keeping the list already loaded"):format(repo_key, err))
 			t:resolve(false)
 		else
 			t:reject(("Failed to load %s: %s"):format(repo_key, err))
 		end
+	end
+
+	work:next(function(recompiled)
+		t:resolve(recompiled)
+	end, function(err)
+		err = tostring(err)
+
+		if not has_cache then
+			keep_loaded_list(err)
+			return
+		end
+
+		data.LoadCachedRepository(repo, branch, base_path, meta and meta.SoundCount):next(function(loaded)
+			if loaded then
+				chatsounds.Log(("Could not update %s (%s), using the cached list"):format(repo_key, err))
+				t:resolve(false)
+			else
+				keep_loaded_list(err)
+			end
+		end)
 	end)
 
 	return t
@@ -654,6 +776,25 @@ local function compute_dynamic_lookup_hash()
 	return util.SHA1(table.concat(table.GetKeys(data.Repositories), ";") .. ";v" .. DYN_LOOKUP_VERSION)
 end
 
+local function sound_url_less(a, b)
+	local mt_a, mt_b = getmetatable(a), getmetatable(b)
+	local prefix_a, prefix_b = mt_a and mt_a.UrlPrefix, mt_b and mt_b.UrlPrefix
+	if not prefix_a or not prefix_b then
+		return a.Url < b.Url
+	end
+
+	local path_a, path_b = rawget(a, "ContentPath"), rawget(b, "ContentPath")
+	if prefix_a == prefix_b then
+		return path_a < path_b
+	end
+
+	if prefix_a:find(prefix_b, 1, true) ~= 1 and prefix_b:find(prefix_a, 1, true) ~= 1 then
+		return prefix_a < prefix_b
+	end
+
+	return prefix_a .. path_a < prefix_b .. path_b
+end
+
 local function merge_repos(rebuild_dynamic_lookup)
 	local should_build_dynamic = false
 	if CLIENT then
@@ -678,7 +819,7 @@ local function merge_repos(rebuild_dynamic_lookup)
 			Dynamic = {},
 		}
 
-		if not should_build_dynamic then
+		if CLIENT and not should_build_dynamic then
 			local json = file.Read("chatsounds/dyn_lookup.json", "DATA")
 			if not json then
 				should_build_dynamic = true
@@ -699,20 +840,24 @@ local function merge_repos(rebuild_dynamic_lookup)
 					max_key_length = #sound_key
 				end
 
-				local urls = {}
+				local seen = {}
 				for _, sound_data in pairs(sound_list) do
 					chatsounds.Runners.Yield()
 
-					if not urls[sound_data.Url] then
-						sound_data.Repository = repo_name
+					local identity = rawget(sound_data, "ContentPath") or sound_data.Url
+					if not seen[identity] then
+						if not getmetatable(sound_data) then
+							sound_data.Repository = repo_name
+						end
+
 						table.insert(lookup.List[sound_key], sound_data)
-						urls[sound_data.Url] = true
+						seen[identity] = true
 
 						update_loading_state()
 					end
 				end
 
-				table.sort(lookup.List[sound_key], function(a, b) return a.Url < b.Url end) -- preserve indexes unless a new sound is added
+				table.sort(lookup.List[sound_key], sound_url_less) -- preserve indexes unless a new sound is added
 
 				if should_build_dynamic then
 					build_dynamic_lookup(lookup.Dynamic, sound_key, existing_node_sounds)
@@ -847,6 +992,8 @@ function data.CompileLists(force_recompile)
 		Text = "Loading chatsounds... %d%%",
 		DisplayPerc = true,
 	}
+
+	delete_legacy_list_caches()
 
 	local resolve_commit = create_commit_resolver()
 	local repo_tasks = {}

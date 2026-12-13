@@ -56,6 +56,14 @@ local function encode_nil(val)
 end
 
 
+local function yield_runner()
+  local runners = chatsounds.Runners
+  if runners then
+    runners.Yield()
+  end
+end
+
+
 local function encode_table(val, stack)
   local res = {}
   stack = stack or {}
@@ -79,6 +87,7 @@ local function encode_table(val, stack)
     end
     -- Encode
     for i, v in ipairs(val) do
+      yield_runner()
       table.insert(res, encode(v, stack))
     end
     stack[val] = nil
@@ -87,6 +96,7 @@ local function encode_table(val, stack)
   else
     -- Treat as an object
     for k, v in pairs(val) do
+      yield_runner()
       if type(k) ~= "string" then
         error("invalid table: mixed or invalid key types")
       end
@@ -282,6 +292,7 @@ local function parse_array(str, i)
   local n = 1
   i = i + 1
   while 1 do
+    yield_runner()
     local x
     i = next_char(str, i, space_chars, true)
     -- Empty / end of array?
@@ -308,6 +319,7 @@ local function parse_object(str, i)
   local res = {}
   i = i + 1
   while 1 do
+    yield_runner()
     local key, val
     i = next_char(str, i, space_chars, true)
     -- Empty / end of object?

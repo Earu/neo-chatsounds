@@ -1,6 +1,6 @@
 local CS_ENABLE = GetConVar("chatsounds_enable")
 local CS_SH_MODE = GetConVar("chatsounds_sh_mode")
-local CS_RUNNER_INTERVAL = GetConVar("chatsounds_runner_interval")
+local CS_RUNNER_BUDGET = GetConVar("chatsounds_runner_budget")
 local CS_HIDE_TEXT = GetConVar("chatsounds_hide_text")
 
 local COLOR_RED = Color(255, 0, 0)
@@ -22,7 +22,7 @@ settings:AddConvarSetting(category_name, "boolean", CS_HIDE_TEXT, "Hide big chat
 settings:AddSpacer(category_name)
 
 settings:AddConvarSetting(category_name, "number", CS_SH_MODE, "\'sh\' mode (0: Disable, 1: Only you, 2: Everyone)", 2, 0)
-settings:AddConvarSetting(category_name, "number", CS_RUNNER_INTERVAL, "Loading speed (higher is faster and laggier)", 999999, 25)
+settings:AddConvarSetting(category_name, "number", CS_RUNNER_BUDGET, "Loading speed in ms per frame (higher is faster and laggier)", 100, 1)
 
 settings:AddSpacer(category_name)
 

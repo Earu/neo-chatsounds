@@ -5,6 +5,32 @@ function runners.SetSynchronous(should_run_sync)
 	is_sync = should_run_sync
 end
 
+local CS_RUNNER_BUDGET = CreateConVar(
+	"chatsounds_runner_budget", "4", FCVAR_ARCHIVE,
+	"Milliseconds per frame chatsounds can spend on background work like loading lists, higher is faster but laggier",
+	1, 100
+)
+
+local frame_budget = CS_RUNNER_BUDGET:GetFloat() / 1000
+cvars.AddChangeCallback("chatsounds_runner_budget", function()
+	frame_budget = CS_RUNNER_BUDGET:GetFloat() / 1000
+end, "chatsounds.Runners")
+
+local function get_frame_id()
+	return CLIENT and FrameNumber() or engine.TickCount()
+end
+
+local current_frame_id = -1
+local frame_start = 0
+local function start_slice()
+	local frame_id = get_frame_id()
+	if frame_id ~= current_frame_id then
+		current_frame_id = frame_id
+		frame_start = SysTime()
+	end
+end
+
+local active_co
 local runner_id = 0
 function runners.Execute(fn, ...)
 	local args = { ... }
@@ -30,7 +56,12 @@ function runners.Execute(fn, ...)
 		runner_id = runner_id + 1
 
 		hook.Add("Think", runner_name, function()
+			start_slice()
+
+			local previous_co = active_co
+			active_co = co
 			local status, result = coroutine.resume(co)
+			active_co = previous_co
 			if not status then
 				hook.Remove("Think", runner_name)
 				t:reject(result)
@@ -46,34 +77,18 @@ function runners.Execute(fn, ...)
 	return t
 end
 
-local CS_RUNNER_INTERVAL = CreateConVar(
-	"chatsounds_runner_interval", "2500", FCVAR_ARCHIVE,
-	"The interval in iterations between each runner yield, can lower or increase perfs",
-	10, 999999
-)
-
--- Yield is called in very hot loops, querying the convar every call is too expensive
-local runner_interval = CS_RUNNER_INTERVAL:GetInt()
-cvars.AddChangeCallback("chatsounds_runner_interval", function()
-	runner_interval = CS_RUNNER_INTERVAL:GetInt()
-end, "chatsounds.Runners")
-
-local iter = 0
-function runners.Yield(max_iters)
+function runners.Yield()
 	if is_sync then return end
-	if not coroutine.running() then return end
+	if not active_co or coroutine.running() ~= active_co then return end
 
-	if iter >= (max_iters or runner_interval) then
+	if SysTime() - frame_start >= frame_budget then
 		coroutine.yield()
-		iter = 0
-	else
-		iter = iter + 1
 	end
 end
 
 function runners.PushValue(value)
 	if is_sync then return value end
-	if not coroutine.running() then return value end
+	if not active_co or coroutine.running() ~= active_co then return value end
 
 	return coroutine.yield(value)
 end

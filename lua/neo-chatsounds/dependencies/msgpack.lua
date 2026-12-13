@@ -457,10 +457,16 @@ local function unpack_str(c, n)
     return s:sub(i, e)
 end
 
+local function yield_runner()
+    local runners = chatsounds.Runners
+    if runners then runners.Yield() end
+end
+
 local function unpack_array(c, n)
     local t = {}
 
     for i = 1, n do
+        yield_runner()
         t[i] = unpack_cursor(c)
     end
 
@@ -471,6 +477,7 @@ local function unpack_map(c, n)
     local t = {}
 
     for i = 1, n do
+        yield_runner()
         local k = unpack_cursor(c)
         local val = unpack_cursor(c)
 
