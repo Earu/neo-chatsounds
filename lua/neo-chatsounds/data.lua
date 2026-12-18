@@ -100,18 +100,17 @@ local function delete_legacy_list_caches()
 	end
 end
 
-local sound_metatables = {}
-local function get_sound_metatable(repo, branch, base_path)
+local function create_sound_metatable(repo, branch, base_path, content)
 	local repo_key = get_repo_key(repo, branch, base_path)
-	local mt = sound_metatables[repo_key]
-	if mt then return mt end
-
 	local url_prefix = BUILD_CONTENT_URL(repo, branch, "")
-	mt = {
+	return {
 		UrlPrefix = url_prefix,
 		__index = function(sound_data, field)
-			if field == "Url" then
-				local url = url_prefix .. rawget(sound_data, "ContentPath")
+			if field == "ContentPath" then
+				local pos = rawget(sound_data, "ContentPos")
+				return content:sub(pos, content:find("\n", pos, true) - 1)
+			elseif field == "Url" then
+				local url = url_prefix .. sound_data.ContentPath
 				rawset(sound_data, "Url", url)
 				return url
 			elseif field == "Path" then
@@ -127,32 +126,32 @@ local function get_sound_metatable(repo, branch, base_path)
 			end
 		end,
 	}
-
-	sound_metatables[repo_key] = mt
-	return mt
 end
 
-local function register_sound(list, lines, sound_mt, realm, sound_key, content_path)
+local function create_repository(repo, branch, base_path, content)
+	return {
+		Content = content,
+		SoundMetatable = create_sound_metatable(repo, branch, base_path, content),
+	}
+end
+
+local LIST_LINE_PATTERN = "([^\t\n]+)\t([^\t\n]+)\t()([^\n]+)\n"
+
+local function add_list_line(lines, realm, sound_key, content_path)
 	if realm:find("[\t\n]") or content_path:find("[\t\n]") then return false end
 
-	local sounds = list[sound_key]
-	if not sounds then
-		sounds = {}
-		list[sound_key] = sounds
-	end
-
-	sounds[#sounds + 1] = setmetatable({ Realm = realm, ContentPath = content_path }, sound_mt)
-
-	if lines then
-		lines[#lines + 1] = sound_key .. "\t" .. realm .. "\t" .. content_path .. "\n"
-	end
+	lines[#lines + 1] = sound_key .. "\t" .. realm .. "\t" .. content_path .. "\n"
 
 	return true
 end
 
-local function write_list_cache(cache_id, lines)
+local function build_list_content(lines)
+	return LIST_CACHE_HEADER .. table.concat(lines) .. LIST_CACHE_FOOTER
+end
+
+local function write_list_cache(cache_id, content)
 	ensure_cache_dir()
-	file.Write(get_list_cache_path(cache_id), LIST_CACHE_HEADER .. table.concat(lines) .. LIST_CACHE_FOOTER)
+	file.Write(get_list_cache_path(cache_id), content)
 end
 
 local function read_meta(cache_id)
@@ -297,34 +296,21 @@ local function read_list_cache(repo, branch, base_path, expected_count)
 		return failed_task("cached list is corrupted")
 	end
 
-	local list = {}
-	local sound_count = 0
-	local sound_mt = get_sound_metatable(repo, branch, base_path)
-
 	return chatsounds.Runners.Execute(function()
 		if data.Loading and expected_count then
 			data.Loading.Target = data.Loading.Target + expected_count
-		end
-
-		for sound_key, realm, content_path in content:gmatch("([^\t\n]+)\t([^\t\n]+)\t([^\n]+)\n") do
-			chatsounds.Runners.Yield()
-
-			update_loading_state()
-
-			if register_sound(list, nil, sound_mt, realm, sound_key, content_path) then
-				sound_count = sound_count + 1
-			end
+			data.Loading.Current = data.Loading.Current + expected_count
 		end
 	end):next(function()
-		return { List = list, SoundCount = sound_count }
+		return content
 	end)
 end
 
 function data.LoadCachedRepository(repo, branch, path, expected_count)
 	local t = chatsounds.Tasks.new()
 
-	read_list_cache(repo, branch, path, expected_count):next(function(result)
-		data.Repositories[get_repo_key(repo, branch, path)] = { List = result.List }
+	read_list_cache(repo, branch, path, expected_count):next(function(content)
+		data.Repositories[get_repo_key(repo, branch, path)] = create_repository(repo, branch, path, content)
 		t:resolve(true)
 	end, function(err)
 		chatsounds.DebugLog(("Could not load the cached list of %s: %s"):format(get_repo_key(repo, branch, path), tostring(err)))
@@ -334,11 +320,9 @@ function data.LoadCachedRepository(repo, branch, path, expected_count)
 	return t
 end
 
-local function compile_msgpack_list(body, repo, branch, base_path)
-	local list = {}
+local function compile_msgpack_list(body, base_path)
 	local lines = {}
 	local sound_count = 0
-	local sound_mt = get_sound_metatable(repo, branch, base_path)
 
 	return chatsounds.Runners.Execute(function()
 		local contents = chatsounds.MsgPack.unpack(body)
@@ -359,12 +343,12 @@ local function compile_msgpack_list(body, repo, branch, base_path)
 			local sound_key = raw_sound_data[2]:lower():gsub("%.ogg$", ""):gsub("[%_%-]", " "):gsub("[%s\t\n\r]+", " ")
 			local content_path = ("%s/%s"):format(base_path, raw_sound_data[3])
 
-			if #sound_key > 0 and register_sound(list, lines, sound_mt, realm, sound_key, content_path) then
+			if #sound_key > 0 and add_list_line(lines, realm, sound_key, content_path) then
 				sound_count = sound_count + 1
 			end
 		end
 	end):next(function()
-		return { List = list, Lines = lines, SoundCount = sound_count }
+		return { Lines = lines, SoundCount = sound_count }
 	end)
 end
 
@@ -410,12 +394,10 @@ local function collect_tree_paths(body)
 	return paths
 end
 
-local function compile_tree_list(body, repo, branch, base_path)
-	local list = {}
+local function compile_tree_list(body, base_path)
 	local lines = {}
 	local sound_count = 0
 	local base_prefix = base_path .. "/"
-	local sound_mt = get_sound_metatable(repo, branch, base_path)
 
 	return chatsounds.Runners.Execute(function()
 		local paths = collect_tree_paths(body)
@@ -449,14 +431,14 @@ local function compile_tree_list(body, repo, branch, base_path)
 						sound_key = path_chunks[#path_chunks]:lower():gsub("%.ogg$", ""):gsub("[%_%-]", " "):gsub("[%s\t\n\r]+", " "):Trim():sub(2)
 					end
 
-					if #sound_key > 0 and register_sound(list, lines, sound_mt, realm, sound_key, file_path) then
+					if #sound_key > 0 and add_list_line(lines, realm, sound_key, file_path) then
 						sound_count = sound_count + 1
 					end
 				end
 			end
 		end
 	end):next(function()
-		return { List = list, Lines = lines, SoundCount = sound_count }
+		return { Lines = lines, SoundCount = sound_count }
 	end)
 end
 
@@ -508,11 +490,12 @@ local function build_repository(repo, branch, base_path, use_msgpack, force_reco
 
 		local start_time = SysTime()
 		local compiler = use_msgpack and compile_msgpack_list or compile_tree_list
-		compiler(res.Body, repo, branch, base_path):next(guard(work, function(result)
-			data.Repositories[repo_key] = { List = result.List }
+		compiler(res.Body, base_path):next(guard(work, function(result)
+			local content = build_list_content(result.Lines)
+			data.Repositories[repo_key] = create_repository(repo, branch, base_path, content)
 
 			file.Delete(get_meta_cache_path(cache_id))
-			write_list_cache(cache_id, result.Lines)
+			write_list_cache(cache_id, content)
 			write_meta(cache_id, {
 				Commit = commit,
 				Hash = hash,
@@ -777,13 +760,8 @@ local function compute_dynamic_lookup_hash()
 end
 
 local function sound_url_less(a, b)
-	local mt_a, mt_b = getmetatable(a), getmetatable(b)
-	local prefix_a, prefix_b = mt_a and mt_a.UrlPrefix, mt_b and mt_b.UrlPrefix
-	if not prefix_a or not prefix_b then
-		return a.Url < b.Url
-	end
-
-	local path_a, path_b = rawget(a, "ContentPath"), rawget(b, "ContentPath")
+	local prefix_a, prefix_b = getmetatable(a).UrlPrefix, getmetatable(b).UrlPrefix
+	local path_a, path_b = a.ContentPath, b.ContentPath
 	if prefix_a == prefix_b then
 		return path_a < path_b
 	end
@@ -830,38 +808,45 @@ local function merge_repos(rebuild_dynamic_lookup)
 
 		local max_key_length = 0
 		local existing_node_sounds = {}
-		for repo_name, repo in pairs(data.Repositories) do
-			for sound_key, sound_list in pairs(repo.List) do
-				if not lookup.List[sound_key] then
-					lookup.List[sound_key] = {}
+		for _, repo in pairs(data.Repositories) do
+			local sound_mt = repo.SoundMetatable
+			local seen = {}
+			for sound_key, realm, content_pos, content_path in repo.Content:gmatch(LIST_LINE_PATTERN) do
+				chatsounds.Runners.Yield()
+
+				local sounds = lookup.List[sound_key]
+				if not sounds then
+					sounds = {}
+					lookup.List[sound_key] = sounds
 				end
 
 				if #sound_key > max_key_length then
 					max_key_length = #sound_key
 				end
 
-				local seen = {}
-				for _, sound_data in pairs(sound_list) do
-					chatsounds.Runners.Yield()
+				local identity = sound_key .. "\t" .. content_path
+				if not seen[identity] then
+					seen[identity] = true
+					sounds[#sounds + 1] = setmetatable({ Realm = realm, ContentPos = content_pos }, sound_mt)
 
-					local identity = rawget(sound_data, "ContentPath") or sound_data.Url
-					if not seen[identity] then
-						if not getmetatable(sound_data) then
-							sound_data.Repository = repo_name
-						end
+					update_loading_state()
+				end
 
-						table.insert(lookup.List[sound_key], sound_data)
-						seen[identity] = true
+				if not seen[sound_key] then
+					seen[sound_key] = true
 
-						update_loading_state()
+					if should_build_dynamic then
+						build_dynamic_lookup(lookup.Dynamic, sound_key, existing_node_sounds)
 					end
 				end
+			end
+		end
 
-				table.sort(lookup.List[sound_key], sound_url_less) -- preserve indexes unless a new sound is added
+		for _, sounds in pairs(lookup.List) do
+			chatsounds.Runners.Yield()
 
-				if should_build_dynamic then
-					build_dynamic_lookup(lookup.Dynamic, sound_key, existing_node_sounds)
-				end
+			if #sounds > 1 then
+				table.sort(sounds, sound_url_less) -- preserve indexes unless a new sound is added
 			end
 		end
 
